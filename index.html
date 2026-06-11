@@ -1,0 +1,437 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#14201b">
+  <title>Гонки</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      margin: 0;
+      overflow: hidden;
+      overscroll-behavior: none;
+      touch-action: none;
+      background: #14201b;
+      color: #eef6f4;
+      font-family: Arial, sans-serif;
+      user-select: none;
+    }
+    body { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+    canvas { display: block; width: 100vw; height: 100vh; }
+    .hud {
+      position: fixed;
+      top: max(12px, env(safe-area-inset-top));
+      left: max(12px, env(safe-area-inset-left));
+      right: max(12px, env(safe-area-inset-right));
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+      pointer-events: none;
+      z-index: 2;
+    }
+    .box {
+      min-width: 0;
+      padding: 9px 10px;
+      border: 1px solid rgba(255,255,255,.18);
+      border-radius: 8px;
+      background: rgba(12,18,22,.82);
+      box-shadow: 0 10px 24px rgba(0,0,0,.22);
+    }
+    .label { display: block; margin-bottom: 4px; color: #aab8bd; font-size: 10px; font-weight: 700; text-transform: uppercase; }
+    .value { display: block; overflow: hidden; font-size: 18px; font-weight: 800; font-variant-numeric: tabular-nums; line-height: 1; white-space: nowrap; text-overflow: ellipsis; }
+    .pad {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: max(14px, env(safe-area-inset-bottom));
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      padding: 0 max(16px, env(safe-area-inset-right)) 0 max(16px, env(safe-area-inset-left));
+      z-index: 3;
+      pointer-events: none;
+    }
+    .cluster { display: grid; grid-template-columns: repeat(2, 62px); gap: 10px; pointer-events: auto; }
+    .pedals { grid-template-columns: 62px; }
+    .btn {
+      width: 62px;
+      height: 62px;
+      border: 1px solid rgba(255,255,255,.22);
+      border-radius: 8px;
+      background: rgba(10,16,20,.74);
+      color: #eef6f4;
+      font-size: 28px;
+      font-weight: 900;
+      line-height: 1;
+      box-shadow: 0 10px 24px rgba(0,0,0,.25);
+    }
+    .btn:active, .btn.down { background: rgba(255,203,69,.86); color: #1d1a10; }
+    .flash {
+      position: fixed;
+      top: 18%;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 12px 18px;
+      border: 1px solid rgba(255,203,69,.45);
+      border-radius: 8px;
+      background: rgba(37,30,11,.9);
+      color: #ffcb45;
+      font-weight: 900;
+      opacity: 0;
+      transition: opacity .16s ease;
+      pointer-events: none;
+      z-index: 4;
+    }
+    .flash.on { opacity: 1; }
+    @media (min-width: 760px) {
+      .hud { right: auto; grid-template-columns: repeat(3, 126px); }
+      .pad { opacity: .35; }
+      .pad:hover { opacity: 1; }
+    }
+    @media (max-width: 420px) {
+      .box { padding: 8px 7px; }
+      .value { font-size: 15px; }
+      .cluster { grid-template-columns: repeat(2, 54px); gap: 8px; }
+      .pedals { grid-template-columns: 54px; }
+      .btn { width: 54px; height: 54px; font-size: 24px; }
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game"></canvas>
+  <div class="hud">
+    <div class="box"><span class="label">Круг</span><span class="value" id="lap">00:00.000</span></div>
+    <div class="box"><span class="label">Best Time</span><span class="value" id="best">--:--.---</span></div>
+    <div class="box"><span class="label">Скорость</span><span class="value" id="speed">0</span></div>
+  </div>
+  <div class="pad" aria-hidden="true">
+    <div class="cluster">
+      <button class="btn" data-key="ArrowLeft">‹</button>
+      <button class="btn" data-key="ArrowRight">›</button>
+    </div>
+    <div class="cluster pedals">
+      <button class="btn" data-key="ArrowUp">▲</button>
+      <button class="btn" data-key="ArrowDown">▼</button>
+    </div>
+  </div>
+  <div class="flash" id="flash">Новый лучший круг</div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+      tg.disableVerticalSwipes && tg.disableVerticalSwipes();
+      tg.setHeaderColor && tg.setHeaderColor('#14201b');
+      tg.setBackgroundColor && tg.setBackgroundColor('#14201b');
+    }
+
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const lapNode = document.getElementById('lap');
+    const bestNode = document.getElementById('best');
+    const speedNode = document.getElementById('speed');
+    const flashNode = document.getElementById('flash');
+    const pressed = new Set();
+    const bestKey = 'telegram-racing-mvp-best-time';
+
+    let w = 0, h = 0, last = 0, lapStart = 0, flashUntil = 0;
+    let bestTime = Number(localStorage.getItem(bestKey)) || null;
+    let checkpoint = false, wasAtFinish = true, wasAtCheckpoint = false;
+
+    const track = { cx: 0, cy: 0, rx: 0, ry: 0, road: 80, half: 40 };
+    const car = { x: 0, y: 0, angle: -Math.PI / 2, speed: 0, slide: 0, len: 42, wid: 24 };
+
+    function resize() {
+      const dpr = Math.max(1, Math.min(2, devicePixelRatio || 1));
+      const stableHeight = tg && tg.viewportStableHeight ? tg.viewportStableHeight : innerHeight;
+      w = innerWidth;
+      h = Math.max(420, stableHeight);
+      canvas.width = Math.floor(w * dpr);
+      canvas.height = Math.floor(h * dpr);
+      canvas.style.height = h + 'px';
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      track.cx = w * 0.52;
+      track.cy = h * 0.50;
+      track.rx = Math.max(185, Math.min(390, w * 0.34));
+      track.ry = Math.max(130, Math.min(245, h * 0.25));
+      track.road = Math.max(56, Math.min(88, Math.min(w, h) * 0.115));
+      track.half = track.road / 2;
+      if (!car.x) resetCar();
+    }
+
+    function resetCar() {
+      const p = point(-Math.PI / 2);
+      Object.assign(car, { x: p.x, y: p.y, angle: -Math.PI / 2, speed: 0, slide: 0 });
+      lapStart = performance.now();
+      checkpoint = false;
+      wasAtFinish = true;
+      wasAtCheckpoint = false;
+    }
+
+    function point(a, offset = 0) {
+      return {
+        x: track.cx + (track.rx + offset) * Math.cos(a),
+        y: track.cy + (track.ry + offset) * Math.sin(a)
+      };
+    }
+
+    function roadDistance(x, y) {
+      const a = Math.atan2((y - track.cy) / track.ry, (x - track.cx) / track.rx);
+      const p = point(a);
+      return Math.hypot(x - p.x, y - p.y);
+    }
+
+    function onRoad(x, y) {
+      return roadDistance(x, y) <= track.half;
+    }
+
+    function inGate(x, y, angle) {
+      const p = point(angle);
+      const dx = x - p.x;
+      const dy = y - p.y;
+      const radial = Math.abs(dx * Math.cos(angle) + dy * Math.sin(angle));
+      const tangent = Math.abs(dx * -Math.sin(angle) + dy * Math.cos(angle));
+      return radial < track.half + 12 && tangent < 24;
+    }
+
+    function update(dt, now) {
+      const drive = (pressed.has('ArrowUp') ? 1 : 0) - (pressed.has('ArrowDown') ? 1 : 0);
+      const steer = (pressed.has('ArrowRight') ? 1 : 0) - (pressed.has('ArrowLeft') ? 1 : 0);
+      const asphalt = onRoad(car.x, car.y);
+      const max = asphalt ? 360 : 180;
+
+      if (drive > 0) car.speed += (asphalt ? 255 : 120) * dt;
+      if (drive < 0) car.speed -= (asphalt ? 350 : 180) * dt;
+      if (drive === 0) {
+        car.speed *= Math.pow(asphalt ? 0.985 : 0.94, dt * 60);
+        if (Math.abs(car.speed) < 3) car.speed = 0;
+      }
+      car.speed = clamp(car.speed, -115, max);
+
+      const speedPart = Math.min(1, Math.abs(car.speed) / max);
+      car.angle += steer * (0.25 + speedPart) * 2.35 * dt * Math.sign(car.speed || 1);
+
+      const drift = Math.abs(steer) * speedPart * speedPart;
+      car.slide += steer * drift * 220 * dt;
+      car.slide *= Math.pow(asphalt ? 0.88 : 0.80, dt * 60);
+      car.speed -= drift * Math.abs(car.speed) * 0.42 * dt;
+
+      const fx = Math.cos(car.angle);
+      const fy = Math.sin(car.angle);
+      const sx = Math.cos(car.angle + Math.PI / 2);
+      const sy = Math.sin(car.angle + Math.PI / 2);
+      car.x += (fx * car.speed + sx * car.slide) * dt;
+      car.y += (fy * car.speed + sy * car.slide) * dt;
+      car.x = clamp(car.x, 34, w - 34);
+      car.y = clamp(car.y, 34, h - 34);
+
+      const atCheckpoint = inGate(car.x, car.y, Math.PI / 2);
+      if (atCheckpoint && !wasAtCheckpoint) checkpoint = true;
+      wasAtCheckpoint = atCheckpoint;
+
+      const atFinish = inGate(car.x, car.y, -Math.PI / 2);
+      if (atFinish && !wasAtFinish && checkpoint && car.speed > 40) {
+        const lap = now - lapStart;
+        lapStart = now;
+        checkpoint = false;
+        if (!bestTime || lap < bestTime) {
+          bestTime = lap;
+          localStorage.setItem(bestKey, String(Math.round(lap)));
+          flashUntil = now + 1500;
+          tg && tg.HapticFeedback && tg.HapticFeedback.notificationOccurred('success');
+        }
+      }
+      wasAtFinish = atFinish;
+
+      lapNode.textContent = time(now - lapStart);
+      bestNode.textContent = bestTime ? time(bestTime) : '--:--.---';
+      speedNode.textContent = Math.round(Math.abs(car.speed));
+      flashNode.classList.toggle('on', now < flashUntil);
+    }
+
+    function draw() {
+      const bg = ctx.createLinearGradient(0, 0, w, h);
+      bg.addColorStop(0, '#193426');
+      bg.addColorStop(.55, '#24442c');
+      bg.addColorStop(1, '#152820');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
+
+      ctx.save();
+      ctx.globalAlpha = .14;
+      ctx.strokeStyle = '#9ac67f';
+      ctx.lineWidth = 1;
+      for (let x = -80; x < w + 80; x += 42) {
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x + h * .28, h);
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      strokeTrack('#101416', track.road + 22);
+      strokeTrack('#5d6568', track.road);
+      strokeTrack('#434a4f', track.road - 16);
+      ctx.setLineDash([22, 22]);
+      strokeTrack('rgba(245,248,238,.45)', 3);
+      ctx.setLineDash([]);
+      drawGate(Math.PI / 2, false);
+      drawGate(-Math.PI / 2, true);
+      drawCar();
+    }
+
+    function strokeTrack(color, lineWidth) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lineWidth;
+      ctx.beginPath();
+      ctx.ellipse(track.cx, track.cy, track.rx, track.ry, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    function drawGate(angle, finish) {
+      const p = point(angle);
+      const len = track.road + 20;
+      ctx.save();
+      ctx.translate(p.x, p.y);
+      ctx.rotate(angle);
+      if (finish) {
+        for (let i = 0; i < 8; i++) {
+          ctx.fillStyle = i % 2 ? '#1d2224' : '#f4f1e8';
+          ctx.fillRect(-6, -len / 2 + i * len / 8, 12, len / 8);
+        }
+      } else {
+        ctx.strokeStyle = 'rgba(114,223,157,.7)';
+        ctx.lineWidth = 8;
+        ctx.beginPath();
+        ctx.moveTo(0, -len / 2);
+        ctx.lineTo(0, len / 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function drawCar() {
+      if (Math.abs(car.slide) > 18 && Math.abs(car.speed) > 90) {
+        ctx.save();
+        ctx.translate(car.x, car.y);
+        ctx.rotate(car.angle);
+        ctx.globalAlpha = clamp((Math.abs(car.slide) - 18) / 100, .08, .36);
+        ctx.strokeStyle = '#15181a';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(-13, -10);
+        ctx.lineTo(-38, -14);
+        ctx.moveTo(-13, 10);
+        ctx.lineTo(-38, 14);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.translate(car.x, car.y);
+      ctx.rotate(car.angle);
+      round(-car.len / 2 + 3, -car.wid / 2 + 5, car.len, car.wid, 6);
+      ctx.fillStyle = 'rgba(0,0,0,.28)';
+      ctx.fill();
+      round(-car.len / 2, -car.wid / 2, car.len, car.wid, 7);
+      ctx.fillStyle = '#d73535';
+      ctx.fill();
+      round(0, -car.wid / 2 + 3, 15, car.wid - 6, 5);
+      ctx.fillStyle = '#ff6262';
+      ctx.fill();
+      round(-7, -car.wid / 2 + 5, 15, car.wid - 10, 4);
+      ctx.fillStyle = '#1d3038';
+      ctx.fill();
+      ctx.fillStyle = '#101416';
+      ctx.fillRect(-15, -15, 12, 5);
+      ctx.fillRect(-15, 10, 12, 5);
+      ctx.fillRect(9, -15, 11, 5);
+      ctx.fillRect(9, 10, 11, 5);
+      ctx.fillStyle = '#ffe083';
+      ctx.fillRect(17, -8, 4, 5);
+      ctx.fillRect(17, 3, 4, 5);
+      ctx.restore();
+    }
+
+    function round(x, y, ww, hh, r) {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.lineTo(x + ww - r, y);
+      ctx.quadraticCurveTo(x + ww, y, x + ww, y + r);
+      ctx.lineTo(x + ww, y + hh - r);
+      ctx.quadraticCurveTo(x + ww, y + hh, x + ww - r, y + hh);
+      ctx.lineTo(x + r, y + hh);
+      ctx.quadraticCurveTo(x, y + hh, x, y + hh - r);
+      ctx.lineTo(x, y + r);
+      ctx.quadraticCurveTo(x, y, x + r, y);
+      ctx.closePath();
+    }
+
+    function loop(now) {
+      const dt = Math.min(.033, (now - last) / 1000);
+      last = now;
+      update(dt, now);
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    function time(ms) {
+      const m = Math.floor(ms / 60000);
+      const s = Math.floor(ms % 60000 / 1000);
+      const mm = Math.floor(ms % 1000);
+      return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(mm).padStart(3, '0')}`;
+    }
+
+    function clamp(v, min, max) {
+      return Math.max(min, Math.min(max, v));
+    }
+
+    function setKey(key, down, button) {
+      down ? pressed.add(key) : pressed.delete(key);
+      if (button) button.classList.toggle('down', down);
+    }
+
+    addEventListener('resize', resize);
+    addEventListener('orientationchange', () => setTimeout(resize, 180));
+    tg && tg.onEvent && tg.onEvent('viewportChanged', resize);
+    addEventListener('keydown', e => {
+      if (e.key.startsWith('Arrow')) e.preventDefault();
+      setKey(e.key, true);
+      if (e.key.toLowerCase() === 'r') resetCar();
+    }, { passive: false });
+    addEventListener('keyup', e => setKey(e.key, false));
+
+    document.querySelectorAll('.btn').forEach(button => {
+      const key = button.dataset.key;
+      const down = event => {
+        event.preventDefault();
+        setKey(key, true, button);
+        tg && tg.HapticFeedback && tg.HapticFeedback.impactOccurred('light');
+      };
+      const up = event => {
+        event.preventDefault();
+        setKey(key, false, button);
+      };
+      button.addEventListener('pointerdown', down);
+      button.addEventListener('pointerup', up);
+      button.addEventListener('pointercancel', up);
+      button.addEventListener('pointerleave', up);
+    });
+
+    resize();
+    bestNode.textContent = bestTime ? time(bestTime) : '--:--.---';
+    requestAnimationFrame(now => {
+      last = now;
+      lapStart = now;
+      requestAnimationFrame(loop);
+    });
+  </script>
+</body>
+</html>
